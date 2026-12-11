@@ -1,0 +1,615 @@
+#include <iostream>
+#include <vector>
+#include <string>
+#include <fstream>
+#include <sstream>
+#include <iomanip>
+#include <algorithm>
+#include <queue>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <limits>
+using namespace std;
+
+// Smart Water Distribution & Consumption Management System
+// Course: U26CS391 - Problem Solving using C++
+
+template <typename T>
+T readValue(const string& prompt) {
+    T value;
+    while (true) {
+        cout << prompt;
+        if (cin >> value) return value;
+        // FIX: stop instead of looping forever when input ends (Ctrl+D / Ctrl+Z / piped input).
+        if (cin.eof()) throw runtime_error("Input stream closed.");
+        cout << "Invalid input. Try again.\n";
+        cin.clear();
+        cin.ignore(numeric_limits<streamsize>::max(), '\n');
+    }
+}
+
+string readLine(const string& prompt) {
+    cout << prompt;
+    string value;
+    // FIX: report end of input instead of silently returning an empty string.
+    if (!getline(cin >> ws, value)) throw runtime_error("Input stream closed.");
+    return value;
+}
+
+// Portable replacement for std::quoted (which needs C++14): writes/reads a
+// string inside double quotes, escaping '"' and '\' with a backslash.
+struct QuotedOut { const string& s; };
+struct QuotedIn  { string& s; };
+inline QuotedOut quotedStr(const string& s) { return QuotedOut{s}; }
+inline QuotedIn  quotedStr(string& s)       { return QuotedIn{s}; }
+
+inline ostream& operator<<(ostream& out, QuotedOut q) {
+    out << '"';
+    for (char c : q.s) {
+        if (c == '"' || c == '\\') out << '\\';
+        out << c;
+    }
+    return out << '"';
+}
+
+inline istream& operator>>(istream& in, QuotedIn q) {
+    q.s.clear();
+    char c;
+    in >> ws;
+    if (!in.get(c) || c != '"') { in.setstate(ios::failbit); return in; }
+    while (in.get(c)) {
+        if (c == '\\') {
+            if (!in.get(c)) break;
+        } else if (c == '"') {
+            return in;
+        }
+        q.s += c;
+    }
+    in.setstate(ios::failbit);
+    return in;
+}
+
+struct Household {
+    string id, head, address, contact;
+    int members = 0;
+    bool active = true;
+    double allocated = 0, consumed = 0, outstanding = 0;
+};
+
+struct Tank {
+    string id, refillDate;
+    double capacity = 0, available = 0, minimum = 0;
+};
+
+struct Distribution {
+    string id, householdId, tankId, date;
+    double quantity = 0;
+    string status = "Completed";
+};
+
+struct Consumption {
+    string id, householdId, date;
+    double allocated = 0, actual = 0;
+};
+
+struct Bill {
+    string householdId, period, status;
+    double rate = 0, previous = 0, current = 0, total = 0, paid = 0;
+};
+
+// Operator overloading: combine two water quantities.
+class WaterQuantity {
+public:
+    double litres;
+    WaterQuantity(double value = 0) : litres(value) {}
+    WaterQuantity operator+(const WaterQuantity& other) const {
+        return WaterQuantity(litres + other.litres);
+    }
+};
+
+// Inheritance and runtime polymorphism for reports.
+class Report {
+public:
+    virtual void generate() const = 0;
+    virtual ~Report() = default;
+};
+
+class TankReport : public Report {
+    const vector<Tank>& tanks;
+public:
+    TankReport(const vector<Tank>& t) : tanks(t) {}
+    void generate() const override {
+        cout << "\n--- TANK STATUS REPORT ---\n";
+        for (const auto& t : tanks) {
+            cout << t.id << " | Capacity: " << t.capacity
+                 << " L | Available: " << t.available << " L";
+            if (t.available <= t.minimum) cout << " | LOW STORAGE ALERT";
+            cout << '\n';
+        }
+        if (tanks.empty()) cout << "No tank records.\n";
+    }
+};
+
+class WaterSystem {
+    vector<Household> households;
+    vector<Tank> tanks;
+    vector<Distribution> distributions;
+    vector<Consumption> consumptions;
+    vector<Bill> bills;
+    queue<string> pendingRequests;       // FIFO distribution request queue
+    map<string, double> householdUsage;  // household-wise usage
+    set<string> householdIds;            // duplicate ID prevention
+
+    const double ratePerLitre = 0.02;     // configurable sample rate
+
+    Household* findHousehold(const string& id) {
+        for (auto& h : households) if (h.id == id) return &h;
+        return nullptr;
+    }
+
+    Tank* findTank(const string& id) {
+        for (auto& t : tanks) if (t.id == id) return &t;
+        return nullptr;
+    }
+
+    // Recursive total of household consumption.
+    double recursiveTotal(size_t index) const {
+        if (index >= households.size()) return 0;
+        return households[index].consumed + recursiveTotal(index + 1);
+    }
+
+    // Friend function can inspect private household records.
+    friend void showSystemSummary(const WaterSystem& system);
+
+    void saveText() const {
+        ofstream out("water_data.txt");
+        if (!out) throw runtime_error("Unable to open water_data.txt for writing.");
+        // FIX: default precision is 6 digits, which silently corrupts larger litre/rupee values.
+        out << setprecision(17);
+        out << households.size() << '\n';
+        for (const auto& h : households) {
+            out << quotedStr(h.id) << ' ' << quotedStr(h.head) << ' '
+                << quotedStr(h.address) << ' ' << quotedStr(h.contact) << ' '
+                << h.members << ' ' << h.active << ' '
+                << h.allocated << ' ' << h.consumed << ' ' << h.outstanding << '\n';
+        }
+        out << tanks.size() << '\n';
+        for (const auto& t : tanks)
+            out << quotedStr(t.id) << ' ' << quotedStr(t.refillDate) << ' '
+                << t.capacity << ' ' << t.available << ' ' << t.minimum << '\n';
+        out << distributions.size() << '\n';
+        for (const auto& d : distributions)
+            out << quotedStr(d.id) << ' ' << quotedStr(d.householdId) << ' '
+                << quotedStr(d.tankId) << ' ' << quotedStr(d.date) << ' '
+                << d.quantity << ' ' << quotedStr(d.status) << '\n';
+        out << consumptions.size() << '\n';
+        for (const auto& c : consumptions)
+            out << quotedStr(c.id) << ' ' << quotedStr(c.householdId) << ' '
+                << quotedStr(c.date) << ' ' << c.allocated << ' ' << c.actual << '\n';
+        out << bills.size() << '\n';
+        for (const auto& b : bills)
+            out << quotedStr(b.householdId) << ' ' << quotedStr(b.period) << ' '
+                << quotedStr(b.status) << ' ' << b.rate << ' ' << b.previous << ' '
+                << b.current << ' ' << b.total << ' ' << b.paid << '\n';
+        if (!out) throw runtime_error("Text file write failed.");
+    }
+
+    void loadText() {
+        ifstream in("water_data.txt");
+        if (!in) {
+            cout << "No saved data found. Starting with an empty system.\n";
+            return;
+        }
+        size_t n;
+        if (!(in >> n)) throw runtime_error("Saved data file is damaged.");
+        households.clear(); tanks.clear(); distributions.clear();
+        consumptions.clear(); bills.clear(); householdIds.clear(); householdUsage.clear();
+        for (size_t i = 0; i < n; ++i) {
+            Household h;
+            in >> quotedStr(h.id) >> quotedStr(h.head) >> quotedStr(h.address)
+               >> quotedStr(h.contact) >> h.members >> h.active
+               >> h.allocated >> h.consumed >> h.outstanding;
+            if (!in) throw runtime_error("Error reading household records.");
+            households.push_back(h); householdIds.insert(h.id);
+            householdUsage[h.id] = h.consumed;   // FIX: rebuild usage map after loading
+        }
+        if (!(in >> n)) throw runtime_error("Error reading tank count.");
+        for (size_t i = 0; i < n; ++i) {
+            Tank t;
+            in >> quotedStr(t.id) >> quotedStr(t.refillDate) >> t.capacity >> t.available >> t.minimum;
+            if (!in) throw runtime_error("Error reading tank records.");
+            tanks.push_back(t);
+        }
+        if (!(in >> n)) throw runtime_error("Error reading distribution count.");
+        for (size_t i = 0; i < n; ++i) {
+            Distribution d;
+            in >> quotedStr(d.id) >> quotedStr(d.householdId) >> quotedStr(d.tankId)
+               >> quotedStr(d.date) >> d.quantity >> quotedStr(d.status);
+            if (!in) throw runtime_error("Error reading distribution records.");
+            distributions.push_back(d);
+        }
+        if (!(in >> n)) throw runtime_error("Error reading consumption count.");
+        for (size_t i = 0; i < n; ++i) {
+            Consumption c;
+            in >> quotedStr(c.id) >> quotedStr(c.householdId) >> quotedStr(c.date)
+               >> c.allocated >> c.actual;
+            if (!in) throw runtime_error("Error reading consumption records.");
+            consumptions.push_back(c);
+        }
+        if (!(in >> n)) throw runtime_error("Error reading billing count.");
+        for (size_t i = 0; i < n; ++i) {
+            Bill b;
+            in >> quotedStr(b.householdId) >> quotedStr(b.period) >> quotedStr(b.status)
+               >> b.rate >> b.previous >> b.current >> b.total >> b.paid;
+            if (!in) throw runtime_error("Error reading billing records.");
+            bills.push_back(b);
+        }
+        cout << "Saved records loaded successfully.\n";
+    }
+
+    void saveBinaryHouseholds() const {
+        // Field-wise binary serialization (no raw struct dump).
+        ofstream out("households.dat", ios::binary);
+        if (!out) throw runtime_error("Unable to open households.dat.");
+        size_t count = households.size();
+        out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+        for (const auto& h : households) {
+            auto writeString = [&](const string& s) {
+                size_t len = s.size();
+                out.write(reinterpret_cast<const char*>(&len), sizeof(len));
+                out.write(s.data(), static_cast<streamsize>(len));
+            };
+            writeString(h.id); writeString(h.head); writeString(h.address); writeString(h.contact);
+            out.write(reinterpret_cast<const char*>(&h.members), sizeof(h.members));
+            out.write(reinterpret_cast<const char*>(&h.active), sizeof(h.active));
+            out.write(reinterpret_cast<const char*>(&h.allocated), sizeof(h.allocated));
+            out.write(reinterpret_cast<const char*>(&h.consumed), sizeof(h.consumed));
+            out.write(reinterpret_cast<const char*>(&h.outstanding), sizeof(h.outstanding));
+        }
+        if (!out) throw runtime_error("Binary file write failed.");
+    }
+
+public:
+    WaterSystem() { loadText(); }
+
+    void registerHousehold() {
+        Household h;
+        h.id = readLine("Household ID: ");
+        if (householdIds.count(h.id)) throw runtime_error("Duplicate household ID.");
+        h.head = readLine("Head of household: ");
+        h.address = readLine("Address / Block: ");
+        h.members = readValue<int>("Number of members: ");
+        if (h.members <= 0) throw invalid_argument("Members must be greater than zero.");
+        h.contact = readLine("Contact number: ");
+        households.push_back(h); householdIds.insert(h.id);
+        cout << "Household registered successfully.\n";
+    }
+
+    void displayHouseholds() const {
+        cout << "\n--- HOUSEHOLDS ---\n";
+        for (const auto& h : households)
+            cout << h.id << " | " << h.head << " | " << h.address
+                 << " | Members: " << h.members << " | "
+                 << (h.active ? "Active" : "Inactive") << '\n';
+        if (households.empty()) cout << "No household records.\n";
+    }
+
+    void searchHousehold() const {
+        string key = readLine("Enter Household ID or head name: ");
+        bool found = false;
+        for (const auto& h : households) {
+            if (h.id == key || h.head == key) {
+                cout << h.id << " | " << h.head << " | " << h.address
+                     << " | Members: " << h.members << " | Contact: " << h.contact
+                     << " | Status: " << (h.active ? "Active" : "Inactive") << '\n';
+                found = true;
+            }
+        }
+        if (!found) cout << "Household not found.\n";
+    }
+
+    void changeConnection() {
+        string id = readLine("Household ID: ");
+        Household* h = findHousehold(id);
+        if (!h) throw runtime_error("Household not found.");
+        int status = readValue<int>("Enter 1 to activate, 0 to deactivate: ");
+        if (status != 0 && status != 1) throw invalid_argument("Enter only 1 or 0.");
+        h->active = (status == 1);
+        cout << "Connection status updated.\n";
+    }
+
+    void addTank() {
+        Tank t;
+        t.id = readLine("Tank ID: ");
+        if (findTank(t.id)) throw runtime_error("Duplicate tank ID.");
+        t.capacity = readValue<double>("Tank capacity (litres): ");
+        if (t.capacity <= 0) throw invalid_argument("Capacity must be positive.");
+        t.available = readValue<double>("Initial available water (litres): ");
+        if (t.available < 0 || t.available > t.capacity)
+            throw invalid_argument("Available water must be within tank capacity.");
+        t.minimum = readValue<double>("Minimum storage alert level: ");
+        if (t.minimum < 0 || t.minimum > t.capacity)
+            throw invalid_argument("Invalid minimum storage level.");
+        t.refillDate = readLine("Last refill date: ");
+        tanks.push_back(t);
+        cout << "Tank added successfully.\n";
+    }
+
+    void replenishTank() {
+        string id = readLine("Tank ID: ");
+        Tank* t = findTank(id);
+        if (!t) throw runtime_error("Tank not found.");
+        double amount = readValue<double>("Quantity to add (litres): ");
+        if (amount <= 0) throw invalid_argument("Quantity must be positive.");
+        if (t->available + amount > t->capacity)
+            throw runtime_error("Replenishment rejected: tank capacity would be exceeded.");
+        string date = readLine("Refill date: ");   // FIX: read all input before changing the tank
+        WaterQuantity current(t->available), added(amount);
+        t->available = (current + added).litres;
+        t->refillDate = date;
+        cout << "Tank replenished. Available water: " << t->available << " litres.\n";
+    }
+
+    void requestDistribution() {
+        string id = readLine("Household ID for request: ");
+        if (!findHousehold(id)) throw runtime_error("Household not found.");
+        pendingRequests.push(id);
+        cout << "Request added to FIFO queue.\n";
+    }
+
+    void distributeWater() {
+        string distributionId = readLine("Distribution ID: ");
+        for (const auto& d : distributions)
+            if (d.id == distributionId) throw runtime_error("Duplicate distribution ID.");
+
+        // FIX: the request was popped before validation, so any failure below lost it.
+        // Now it is removed only when it is served, or when it can never be served.
+        string householdId;
+        bool fromQueue = false;
+        if (!pendingRequests.empty()) {
+            householdId = pendingRequests.front();
+            fromQueue = true;
+            cout << "Processing oldest pending request for " << householdId << ".\n";
+        } else householdId = readLine("Household ID: ");
+
+        Household* h = findHousehold(householdId);
+        if (!h || !h->active) {
+            if (fromQueue) pendingRequests.pop();   // permanently unservable: discard
+            if (!h) throw runtime_error("Household not found.");
+            throw runtime_error("Inactive household connection. Distribution rejected.");
+        }
+        string tankId = readLine("Tank ID: ");
+        Tank* t = findTank(tankId);
+        if (!t) throw runtime_error("Tank not found.");
+
+        double eligible = h->members * 100.0; // sample rule: 100 litres per member
+        cout << "Eligible allocation: " << eligible << " litres\n";
+        cout << "Available before distribution: " << t->available << " litres\n";
+        double amount = readValue<double>("Quantity to allocate: ");
+        if (amount <= 0 || amount > eligible)
+            throw invalid_argument("Allocation must be positive and within eligible limit.");
+        if (amount > t->available) throw runtime_error("Insufficient tank water. Allocation rejected.");
+
+        string date = readLine("Distribution date: ");   // FIX: read before mutating state
+        t->available -= amount;
+        h->allocated += amount;
+        Distribution d;
+        d.id = distributionId; d.householdId = householdId; d.tankId = tankId;
+        d.date = date; d.quantity = amount;
+        distributions.push_back(d);
+        if (fromQueue) pendingRequests.pop();
+        cout << "Distribution completed. Tank balance: " << t->available << " litres.\n";
+    }
+
+    void recordConsumption() {
+        Consumption c;
+        c.id = readLine("Consumption ID: ");
+        for (const auto& old : consumptions)
+            if (old.id == c.id) throw runtime_error("Duplicate consumption ID.");
+        c.householdId = readLine("Household ID: ");
+        Household* h = findHousehold(c.householdId);
+        if (!h) throw runtime_error("Household not found.");
+        c.date = readLine("Date: ");
+        c.allocated = h->allocated - h->consumed;
+        cout << "Remaining allocation: " << c.allocated << " litres\n";
+        c.actual = readValue<double>("Actual consumed quantity: ");
+        if (c.actual < 0) throw invalid_argument("Consumption cannot be negative.");
+        if (c.actual > c.allocated) throw runtime_error("Consumption exceeds remaining allocation.");
+        h->consumed += c.actual;
+        householdUsage[h->id] += c.actual;
+        consumptions.push_back(c);
+        cout << "Consumption recorded. Remaining: " << c.allocated - c.actual << " litres.\n";
+    }
+
+    void generateBill() {
+        string id = readLine("Household ID: ");
+        Household* h = findHousehold(id);
+        if (!h) throw runtime_error("Household not found.");
+        Bill b;
+        b.householdId = id;
+        b.period = readLine("Billing period: ");
+        b.rate = ratePerLitre;
+
+        // FIX: the old code billed the household's *entire* lifetime consumption every time,
+        // so earlier usage was charged again in each new bill. Only bill litres not yet billed.
+        double billedLitres = 0;
+        for (const auto& old : bills)
+            if (old.householdId == id && old.rate > 0) billedLitres += old.current / old.rate;
+        double unbilled = max(0.0, h->consumed - billedLitres);
+
+        b.previous = h->outstanding;
+        b.current = unbilled * b.rate;
+        b.total = b.previous + b.current;
+        b.paid = 0;
+        b.status = (b.total <= 0 ? "Paid" : "Pending");
+        h->outstanding = b.total;
+        bills.push_back(b);
+        cout << fixed << setprecision(2)
+             << "Rate: Rs." << b.rate << " per litre\nCurrent charges: Rs." << b.current
+             << "\nPrevious outstanding: Rs." << b.previous
+             << "\nTotal payable: Rs." << b.total << '\n';
+        cout.unsetf(ios::floatfield); cout << setprecision(6);   // restore default formatting
+    }
+
+    void recordPayment() {
+        const double eps = 1e-9;
+        string id = readLine("Household ID: ");
+        Household* h = findHousehold(id);
+        if (!h) throw runtime_error("Household not found.");
+        if (h->outstanding <= eps) throw runtime_error("No outstanding amount.");
+        double amount = readValue<double>("Payment amount: ");
+        if (amount <= 0 || amount > h->outstanding + eps)
+            throw invalid_argument("Payment must be positive and cannot exceed outstanding balance.");
+        amount = min(amount, h->outstanding);
+        h->outstanding -= amount;
+        if (h->outstanding < eps) h->outstanding = 0;
+        for (auto it = bills.rbegin(); it != bills.rend(); ++it) {
+            if (it->householdId == id && it->total - it->paid > eps) {
+                double due = it->total - it->paid;
+                double applied = min(amount, due);
+                it->paid += applied;
+                amount -= applied;
+                it->status = (it->total - it->paid <= eps ? "Paid" : "Partially Paid");
+                if (amount <= eps) break;
+            }
+        }
+        cout << "Payment recorded. Outstanding balance: Rs."
+             << fixed << setprecision(2) << h->outstanding << '\n';
+        cout.unsetf(ios::floatfield); cout << setprecision(6);
+    }
+
+    void householdConsumptionReport() const {
+        string id = readLine("Household ID: ");
+        bool found = false;
+        for (const auto& h : households) if (h.id == id) {
+            cout << "Allocated: " << h.allocated << " L | Consumed: " << h.consumed
+                 << " L | Remaining: " << h.allocated - h.consumed << " L\n";
+            found = true;
+        }
+        if (!found) cout << "Household not found.\n";
+    }
+
+    void distributionReport() const {
+        double total = 0;
+        for (const auto& d : distributions) total += d.quantity;
+        double available = 0;
+        for (const auto& t : tanks) available += t.available;
+        cout << "Total distributed: " << total << " L\n"
+             << "Current tank water: " << available << " L\n";
+    }
+
+    void excessiveConsumptionReport() const {
+        double threshold = readValue<double>("Consumption threshold (litres): ");
+        bool any = false;
+        for (const auto& h : households)
+            if (h.consumed > threshold) {
+                cout << h.id << " - " << h.head << ": " << h.consumed << " L\n";
+                any = true;
+            }
+        if (!any) cout << "No household exceeds the threshold.\n";
+    }
+
+    void billingReport() const {
+        cout << "\n--- BILLING REPORT ---\n" << fixed << setprecision(2);
+        for (const auto& h : households)
+            cout << h.id << " | Outstanding: Rs." << h.outstanding << '\n';
+        for (const auto& b : bills)
+            cout << b.householdId << " | " << b.period << " | Total: Rs." << b.total
+                 << " | Paid: Rs." << b.paid << " | " << b.status << '\n';
+        cout.unsetf(ios::floatfield); cout << setprecision(6);
+    }
+
+    void tankReport() const {
+        TankReport report(tanks);
+        const Report* reportPointer = &report; // base-class pointer / polymorphism
+        reportPointer->generate();
+    }
+
+    void sortHouseholdsByConsumption() {
+        sort(households.begin(), households.end(),
+             [](const Household& a, const Household& b) { return a.consumed > b.consumed; });
+        cout << "Households sorted by consumption (highest first).\n";
+        displayHouseholds();
+    }
+
+    void findHouseholdWithSTL() const {
+        string id = readLine("Household ID to find: ");
+        auto it = find_if(households.begin(), households.end(),
+                          [&](const Household& h) { return h.id == id; });
+        if (it != households.end()) cout << "Found: " << it->head << '\n';
+        else cout << "Household not found.\n";
+    }
+
+    void saveAll() const {
+        saveText();
+        saveBinaryHouseholds();
+        cout << "Text and binary records saved successfully.\n";
+    }
+
+    void menu() {
+        int choice = -1;
+        do {
+            cout << "\n========== SMART WATER MANAGEMENT ==========\n"
+                 << "1. Register household\n2. Display households\n3. Search household\n"
+                 << "4. Activate/Deactivate household\n5. Add tank\n6. Replenish tank\n"
+                 << "7. Add FIFO distribution request\n8. Distribute water\n"
+                 << "9. Record consumption\n10. Generate bill\n11. Record payment\n"
+                 << "12. Household consumption report\n13. Distribution summary\n"
+                 << "14. Excessive consumption report\n15. Billing report\n"
+                 << "16. Tank status report\n17. Sort households by consumption\n"
+                 << "18. Search household using STL\n19. Save records\n0. Save and Exit\n";
+            try {
+                choice = readValue<int>("Enter choice: ");
+                switch (choice) {
+                    case 1: registerHousehold(); break;
+                    case 2: displayHouseholds(); break;
+                    case 3: searchHousehold(); break;
+                    case 4: changeConnection(); break;
+                    case 5: addTank(); break;
+                    case 6: replenishTank(); break;
+                    case 7: requestDistribution(); break;
+                    case 8: distributeWater(); break;
+                    case 9: recordConsumption(); break;
+                    case 10: generateBill(); break;
+                    case 11: recordPayment(); break;
+                    case 12: householdConsumptionReport(); break;
+                    case 13: distributionReport(); break;
+                    case 14: excessiveConsumptionReport(); break;
+                    case 15: billingReport(); break;
+                    case 16: tankReport(); break;
+                    case 17: sortHouseholdsByConsumption(); break;
+                    case 18: findHouseholdWithSTL(); break;
+                    case 19: saveAll(); break;
+                    case 0: saveAll(); cout << "Thank you. Exiting...\n"; break;
+                    default: cout << "Invalid menu choice.\n";
+                }
+            } catch (const exception& e) {
+                cerr << "Error: " << e.what() << '\n';
+                if (cin.eof()) {          // input is gone: save and leave rather than spin
+                    try { saveAll(); } catch (const exception&) {}
+                    return;
+                }
+            }
+        } while (choice != 0);
+    }
+};
+
+void showSystemSummary(const WaterSystem& system) {
+    cout << "\nTotal households: " << system.households.size()
+         << "\nTotal tanks: " << system.tanks.size()
+         << "\nTotal consumption (recursive): "
+         << system.recursiveTotal(0) << " litres\n";
+}
+
+int main() {
+    try {
+        WaterSystem system;
+        system.menu();
+        showSystemSummary(system);
+    } catch (const exception& e) {
+        cerr << "Fatal error: " << e.what() << '\n';
+        return 1;
+    }
+    return 0;
+}
